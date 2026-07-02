@@ -2,7 +2,7 @@
 Gemini Enterprise Agent Platform の Gemini 画像モデル API クライアント。
 
 素の generateContent を叩く（非公式の wrapped body は使わない）。
-認証は auth.py の ADC access token を使用。
+認証は auth.py の OAuth access token を使用。
 
 リクエスト形式（generateContent）:
   {
@@ -128,7 +128,7 @@ async def generate_images(
     if resp.status_code == 401 or resp.status_code == 403:
         raise ValueError(
             f"認証/権限エラー ({resp.status_code}): {resp.text[:500]}\n"
-            "gcloud ADC のログイン状態、プロジェクトの Gemini Enterprise Agent Platform（aiplatform）API 有効化、"
+            "OAuth ログイン状態（必要なら reauthorize）、プロジェクトの Gemini Enterprise Agent Platform（aiplatform）API 有効化、"
             "および該当モデルへのアクセス権を確認してください。"
         )
 

@@ -1,7 +1,7 @@
 """
 Gemini Enterprise Agent Platform の Gemini 画像モデル生成の定数。
 
-認証は gcloud ADC を使う（auth.py 参照）。非公式APIには依存しない。
+認証は MCP 内蔵のブラウザ OAuth を使う（auth.py 参照）。非公式APIには依存しない。
 
 出所（公式ドキュメント）:
   - https://ai.google.dev/gemini-api/docs/image-generation（モデルID）

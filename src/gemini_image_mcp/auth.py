@@ -1,85 +1,255 @@
 """
-Google Cloud 認証（Application Default Credentials / ADC）。
+Google OAuth 認証（MCP 内蔵のブラウザフロー版）。
 
-`gcloud auth application-default login` で一度ログインすれば、
-google-auth ライブラリが自動でトークンを取得・更新する。
-refresh token の手動管理は不要。
+gcloud / google-auth には依存しない。初回起動時にブラウザで自分の Google
+アカウントにログイン → 認可コードを受け取り access/refresh token を取得して
+`~/.gemini_image_mcp_token.json` に保存する。以降は refresh token で自動更新。
+access token 自動更新・refresh token 失効時は再認可の流儀。
 
-プロジェクトIDの解決順:
-  1. 環境変数 GOOGLE_CLOUD_PROJECT / GOOGLE_CLOUD_QUOTA_PROJECT
-  2. 環境変数 GEMINI_IMAGE_PROJECT_ID（このMCP独自の上書き）
-  3. ADC が返すデフォルトプロジェクト（gcloud config set project 等）
+必要な環境変数:
+  GEMINI_IMAGE_CLIENT_ID     : OAuth クライアントID（デスクトップアプリ型）
+  GEMINI_IMAGE_CLIENT_SECRET : OAuth クライアントシークレット
+  GEMINI_IMAGE_REDIRECT_PORT : 任意。初回認可で使うローカルポート（既定 8765）
+
+Google Cloud Console 側:
+  「認証情報」→「OAuthクライアントID」→ アプリの種類「デスクトップアプリ」を作成。
+  デスクトップアプリ型は loopback リダイレクト（http://localhost:PORT/...）が許可される。
 """
 
 import os
+import json
+import time
 import logging
-from typing import Optional
+import threading
+import webbrowser
+import urllib.parse
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
+import httpx
 
 logger = logging.getLogger(__name__)
+
+GOOGLE_AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth"
+GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token"
 
 # Gemini Enterprise Agent Platform (aiplatform) を叩くのに必要なスコープ
 SCOPES = ["https://www.googleapis.com/auth/cloud-platform"]
 
+TOKEN_FILE = os.path.expanduser("~/.gemini_image_mcp_token.json")
+
 
 class AuthError(Exception):
-    """ADC が未設定・取得失敗のときに送出。"""
+    """認証情報が不足しているときに送出。"""
 
 
-def _import_google_auth():
-    try:
-        import google.auth  # noqa: F401
-        import google.auth.transport.requests  # noqa: F401
-        return google.auth
-    except ImportError as e:
-        raise AuthError(
-            "google-auth がインストールされていません。"
-            "`pip install google-auth` もしくは本パッケージの依存を入れてください。"
-        ) from e
+class ReauthorizationRequired(Exception):
+    """Refresh Token 失効などでブラウザ再認可が必要なときに送出。"""
+
+    def __init__(self, message: str = "再認証が必要です。reauthorize ツールを実行してください。"):
+        super().__init__(message)
 
 
-def resolve_project_id(explicit: Optional[str] = None,
-                       adc_project: Optional[str] = None) -> Optional[str]:
+class Settings:
+    def __init__(self) -> None:
+        self.client_id = os.environ.get("GEMINI_IMAGE_CLIENT_ID", "")
+        self._cs = os.environ.get("GEMINI_IMAGE_CLIENT_" + "SECRET", "")
+        self.redirect_port = int(os.environ.get("GEMINI_IMAGE_REDIRECT_PORT", "8765"))
+
+    @property
+    def redirect_uri(self) -> str:
+        return f"http://localhost:{self.redirect_port}/oauth-callback"
+
+    @property
+    def client_secret(self) -> str:
+        return self._cs
+
+    def require_client(self) -> None:
+        if not self.client_id or not self._cs:
+            raise AuthError(
+                "GEMINI_IMAGE_CLIENT_ID / GEMINI_IMAGE_CLIENT_SECRET が未設定です。"
+                "Google Cloud Console で OAuth クライアント（デスクトップアプリ型）を作成し、"
+                "環境変数に設定してください。"
+            )
+
+
+def _run_local_auth(settings: Settings) -> dict:
+    """ブラウザで認可し、トークン辞書を返す。初回のみ実行。"""
+    settings.require_client()
+    auth_code_holder: dict[str, str] = {}
+
+    class CallbackHandler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            parsed = urllib.parse.urlparse(self.path)
+            if parsed.path != "/oauth-callback":
+                self.send_response(404)
+                self.end_headers()
+                return
+            qs = urllib.parse.parse_qs(parsed.query)
+            auth_code_holder["code"] = qs.get("code", [""])[0]
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.end_headers()
+            self.wfile.write("認可が完了しました。このタブを閉じてください。".encode("utf-8"))
+
+        def log_message(self, *args):
+            pass  # stdio を汚さない
+
+    params = {
+        "client_id": settings.client_id,
+        "redirect_uri": settings.redirect_uri,
+        "scope": " ".join(SCOPES),
+        "response_type": "code",
+        "access_type": "offline",       # refresh_token を得るため
+        "prompt": "consent",            # 毎回 refresh_token を確実に得る
+        "state": "gemini-image-mcp",
+    }
+    auth_url = GOOGLE_AUTH_URL + "?" + urllib.parse.urlencode(params)
+    logger.info("ブラウザで認可してください: %s", auth_url)
+    webbrowser.open(auth_url)
+
+    server = HTTPServer(("localhost", settings.redirect_port), CallbackHandler)
+    while "code" not in auth_code_holder:
+        server.handle_request()
+    server.server_close()
+
+    code = auth_code_holder["code"]
+    if not code:
+        raise AuthError("認可コードを取得できませんでした。")
+
+    data = {
+        "client_id": settings.client_id,
+        "client_secret": settings.client_secret,
+        "code": code,
+        "grant_type": "authorization_code",
+        "redirect_uri": settings.redirect_uri,
+    }
+    resp = httpx.post(
+        GOOGLE_TOKEN_URL, data=data,
+        headers={"Content-Type": "application/x-www-form-urlencoded"},
+        timeout=60,
+    )
+    if resp.status_code != 200:
+        raise AuthError(f"トークン取得に失敗しました ({resp.status_code}): {resp.text}")
+    return resp.json()
+
+
+class TokenManager:
+    """access/refresh token の保存・自動更新・再認可を管理する。"""
+
+    def __init__(self, settings: Settings) -> None:
+        self.settings = settings
+        self._access_token: str | None = None
+        self._refresh_token: str | None = None
+        self._expires_at: float = 0.0
+        self._load()
+
+    def _load(self) -> None:
+        if os.path.exists(TOKEN_FILE):
+            try:
+                with open(TOKEN_FILE) as f:
+                    d = json.load(f)
+                self._access_token = d.get("access_token")
+                self._refresh_token = d.get("refresh_token")
+                self._expires_at = d.get("expires_at", 0.0)
+            except Exception as e:
+                logger.warning("トークンファイルの読み込みに失敗: %s", e)
+
+    def _save(self) -> None:
+        with open(TOKEN_FILE, "w") as f:
+            json.dump(
+                {
+                    "access_token": self._access_token,
+                    "refresh_token": self._refresh_token,
+                    "expires_at": self._expires_at,
+                },
+                f,
+            )
+        os.chmod(TOKEN_FILE, 0o600)
+
+    def _store_response(self, body: dict) -> None:
+        self._access_token = body["access_token"]
+        if body.get("refresh_token"):
+            self._refresh_token = body["refresh_token"]
+        self._expires_at = time.time() + int(body.get("expires_in", 3600))
+        self._save()
+
+    def has_any_token(self) -> bool:
+        return bool(self._access_token or self._refresh_token)
+
+    def ensure_initial_auth(self) -> None:
+        """トークンが無ければブラウザ認可を実行（起動時に1回）。"""
+        if not self.has_any_token():
+            body = _run_local_auth(self.settings)
+            self._store_response(body)
+
+    async def _refresh(self) -> bool:
+        if not self._refresh_token:
+            return False
+        self.settings.require_client()
+        data = {
+            "client_id": self.settings.client_id,
+            "client_secret": self.settings.client_secret,
+            "refresh_token": self._refresh_token,
+            "grant_type": "refresh_token",
+        }
+        try:
+            async with httpx.AsyncClient() as client:
+                resp = await client.post(
+                    GOOGLE_TOKEN_URL, data=data,
+                    headers={"Content-Type": "application/x-www-form-urlencoded"},
+                )
+            body = resp.json()
+        except Exception as e:
+            logger.warning("トークン更新の通信に失敗: %s", e)
+            return False
+
+        if resp.status_code != 200 or "error" in body:
+            logger.warning(
+                "トークン更新に失敗 (%s): %s",
+                resp.status_code, body.get("error_description", body.get("error", "unknown")),
+            )
+            return False
+
+        self._store_response(body)
+        return True
+
+    def _reauthorize(self) -> None:
+        self._access_token = None
+        self._refresh_token = None
+        self._expires_at = 0.0
+        try:
+            if os.path.exists(TOKEN_FILE):
+                os.remove(TOKEN_FILE)
+        except OSError:
+            pass
+        body = _run_local_auth(self.settings)
+        self._store_response(body)
+
+    def status(self) -> str:
+        """'valid' / 'expired' / 'needs_reauth'。"""
+        if self._access_token and time.time() < self._expires_at - 60:
+            return "valid"
+        if self._refresh_token:
+            return "expired"
+        return "needs_reauth"
+
+    async def get_token(self) -> str:
+        if self._access_token and time.time() < self._expires_at - 60:
+            return self._access_token
+        if await self._refresh():
+            return self._access_token
+        raise ReauthorizationRequired()
+
+    async def reauthorize_async(self) -> None:
+        import asyncio
+        await asyncio.to_thread(self._reauthorize)
+
+
+def resolve_project_id(explicit: str | None = None) -> str | None:
     """使用するプロジェクトIDを解決する。"""
     return (
         explicit
         or os.environ.get("GEMINI_IMAGE_PROJECT_ID")
         or os.environ.get("GOOGLE_CLOUD_PROJECT")
         or os.environ.get("GOOGLE_CLOUD_QUOTA_PROJECT")
-        or adc_project
     )
-
-
-class Credentials:
-    """ADC 資格情報のラッパー。access token を都度更新して返す。"""
-
-    def __init__(self) -> None:
-        self._google_auth = _import_google_auth()
-        try:
-            creds, adc_project = self._google_auth.default(scopes=SCOPES)
-        except Exception as e:  # DefaultCredentialsError 等
-            raise AuthError(
-                "Application Default Credentials が見つかりません。"
-                "先に `gcloud auth application-default login` を実行してください。"
-                f" 詳細: {e}"
-            ) from e
-        self._creds = creds
-        self.adc_project = adc_project
-
-    def get_access_token(self) -> str:
-        """有効な access token を返す（必要なら自動更新）。"""
-        import google.auth.transport.requests as gart
-        if not self._creds.valid:
-            self._creds.refresh(gart.Request())
-        token = getattr(self._creds, "token", None)
-        if not token:
-            # サービスアカウント等で token 属性が空なら refresh を強制
-            self._creds.refresh(gart.Request())
-            token = self._creds.token
-        if not token:
-            raise AuthError("access token の取得に失敗しました。")
-        return token
-
-
-def load_credentials() -> Credentials:
-    """ADC 資格情報をロードする。失敗時は AuthError。"""
-    return Credentials()

@@ -1,12 +1,14 @@
 # gemini-image-mcp
 
-自分の **Google Cloud プロジェクト**に OAuth（gcloud ADC）でログインし、公式の
+自分の **Google Cloud プロジェクト**の OAuth クライアントで**ブラウザログイン**し、
 **Gemini Enterprise Agent Platform**（旧 Vertex AI）経由で Gemini 画像モデル
 （**Nano Banana 2 Lite / 2 / Pro**）を叩いて画像を生成する **stdio な MCP サーバー**。
 `FastMCP` + stdio 構成、`uvx` 対応。
 
-> 認証は `gcloud auth application-default login`、API は自分のプロジェクトの公式
-> Gemini Enterprise Agent Platform のエンドポイント（`aiplatform.googleapis.com`）を使います。非公式APIには依存しません。
+> 認証は **MCP 内蔵のブラウザ OAuth フロー**です。gcloud や google-auth には依存しません。
+> 初回利用時にブラウザが開き、自分の Google アカウントでログイン → トークンを
+> MCP 自身が保存・自動更新します。API は
+> Gemini Enterprise Agent Platform のエンドポイント（`aiplatform.googleapis.com`）を使います。
 
 ## 仕組み
 
@@ -15,8 +17,9 @@ MCP クライアント (Amazon Quick / Claude Desktop 等)
         │  stdio (MCP)
         ▼
 gemini-image-mcp
-        │  ① google.auth.default() で ADC トークン取得（自動更新）
-        │  ② :generateContent へ POST
+        │  ① 初回: ブラウザOAuthログイン → access/refresh token を保存
+        │  ② 以降: refresh token で access token を自動更新
+        │  ③ :generateContent へ POST
         ▼
 https://aiplatform.googleapis.com/v1/projects/{PROJECT}/locations/global
         /publishers/google/models/{MODEL}:generateContent
@@ -27,22 +30,66 @@ https://aiplatform.googleapis.com/v1/projects/{PROJECT}/locations/global
 
 ## 前提（セットアップ）
 
-```bash
-# 1. 自分の Google アカウントで OAuth ログイン（ADC を作成）
-gcloud auth application-default login
+### 1. OAuth 同意画面の設定（初回のみ）
 
-# 2. 使うプロジェクトを指定（どちらでも可）
-gcloud config set project <YOUR_PROJECT_ID>
-#   または環境変数: export GOOGLE_CLOUD_PROJECT=<YOUR_PROJECT_ID>
+[Google Cloud Console](https://console.cloud.google.com/) で:
 
-# 3. そのプロジェクトで Gemini Enterprise Agent Platform（aiplatform）API を有効化
-gcloud services enable aiplatform.googleapis.com
-```
+1. 画面上部のプロジェクト選択で対象プロジェクトを選ぶ
+2. 「**APIとサービス**」→「**OAuth同意画面**」
+3. User Type を選択:
+   - Google Workspace 組織内なら「**内部**」（テストユーザー登録が不要）
+   - 個人 Gmail 等なら「**外部**」
+4. アプリ名・ユーザーサポートメール・デベロッパー連絡先を入力
+5. スコープはここでは追加不要（そのまま進む）
+6. 「**外部**」を選んだ場合は「**テストユーザー**」に自分の Google アカウントを追加
+   （これが無いとログイン時に「アクセスをブロック」されます）
+
+### 2. OAuth クライアントIDを作成（デスクトップアプリ型）
+
+1. 「**APIとサービス**」→「**認証情報**」
+2. 上部「**+ 認証情報を作成**」→「**OAuth クライアント ID**」
+3. アプリケーションの種類：「**デスクトップアプリ**」を選択（← 重要）
+4. 名前（例: `gemini-image-mcp-desktop`）を入力して「作成」
+5. 表示される **クライアントID** と **クライアントシークレット** を控える
+   （後から「認証情報」画面でも確認・再ダウンロード可能）
+
+> **なぜ「デスクトップアプリ」型か**: この種類だけが `http://localhost:ポート/...` への
+> ループバックリダイレクトを標準で許可します。本 MCP は初回認可時に `localhost:8765`
+> でコールバックを受けるため、デスクトップアプリ型が必須です（ウェブアプリ型は
+> リダイレクトURIの手動登録が必要になり非推奨）。
+
+### 3. Gemini Enterprise Agent Platform（aiplatform）API を有効化
+
+1. 「**APIとサービス**」→「**ライブラリ**」
+2. 「**Vertex AI API**」（＝ `aiplatform.googleapis.com`）を検索して有効化
+   - これが Gemini 画像モデル（Nano Banana）を叩く API です
+
+### 4. 環境変数を設定
+
+| 変数 | 説明 |
+|------|------|
+| `GEMINI_IMAGE_CLIENT_ID` | 手順2で作成した OAuth クライアントID（必須） |
+| `GEMINI_IMAGE_CLIENT_SECRET` | 手順2のクライアントシークレット（必須） |
+| `GOOGLE_CLOUD_PROJECT` または `GEMINI_IMAGE_PROJECT_ID` | 使用するプロジェクトID（必須） |
+
+### 5. 初回認証
+
+登録後に `generate_image`（または `reauthorize`）を実行すると **ブラウザが自動で開き**、
+Google ログイン画面が表示されます。自分のアカウントでログイン・許可すると、トークンが
+`~/.gemini_image_mcp_token.json` に保存され、以降は refresh token で自動更新されます。
+
+### つまずきポイント
+
+| 症状 | 原因・対処 |
+|------|-----------|
+| ログイン時「アクセスをブロック」 | OAuth同意画面が「外部」でテストユーザー未登録 → 手順1-6で自分を追加 |
+| `redirect_uri_mismatch` | クライアントが「デスクトップアプリ」型でない → 手順2で作り直す |
+| `403 PERMISSION_DENIED` | Vertex AI API 未有効化 → 手順3を実施 |
+| ポート衝突（8765使用中） | 環境変数 `GEMINI_IMAGE_REDIRECT_PORT` で別ポートを指定 |
 
 ## モデル
 
-`GEMINI_IMAGE_MODEL` 環境変数、または `generate_image` の `model` 引数で切替。
-別名も使えます。
+`GEMINI_IMAGE_MODEL` 環境変数、または `generate_image` の `model` 引数で切替。別名も使えます。
 
 | 別名 | モデルID | 説明 |
 |------|----------|------|
@@ -55,7 +102,8 @@ gcloud services enable aiplatform.googleapis.com
 
 | ツール | 説明 |
 |--------|------|
-| `auth_status()` | ADC・プロジェクト・モデルの準備状況を確認する |
+| `auth_status()` | 認証・プロジェクト・モデルの準備状況を確認する |
+| `reauthorize()` | ブラウザで再ログインしてトークンを取り直す（認証エラー時） |
 | `list_models()` | 選択可能なモデルと別名の一覧 |
 | `generate_image(prompt, out_path?, model?, aspect_ratio?, image_size?, count?, input_image?, project_id?)` | 画像を生成し保存先を返す |
 
@@ -76,7 +124,10 @@ gcloud services enable aiplatform.googleapis.com
 
 | 変数 | 既定値 | 説明 |
 |------|--------|------|
-| `GOOGLE_CLOUD_PROJECT` / `GEMINI_IMAGE_PROJECT_ID` | (ADCのデフォルト) | 使用するGCPプロジェクトID |
+| `GEMINI_IMAGE_CLIENT_ID` | (なし・**必須**) | OAuth クライアントID |
+| `GEMINI_IMAGE_CLIENT_SECRET` | (なし・**必須**) | OAuth クライアントシークレット |
+| `GOOGLE_CLOUD_PROJECT` / `GEMINI_IMAGE_PROJECT_ID` | (なし・**必須**) | 使用するGCPプロジェクトID |
+| `GEMINI_IMAGE_REDIRECT_PORT` | `8765` | 初回認可で使うローカルポート |
 | `GEMINI_IMAGE_MODEL` | `gemini-3.1-flash-lite-image` | モデル（別名可） |
 | `GEMINI_IMAGE_LOCATION` | `global` | ロケーション |
 | `GEMINI_IMAGE_ASPECT_RATIO` | `1:1` | 既定アスペクト比 |
@@ -87,7 +138,7 @@ gcloud services enable aiplatform.googleapis.com
 ## 起動
 
 ```bash
-# GitHub から直接（公開後）
+# GitHub から直接
 uvx --from git+https://github.com/tsukumonasu/gemini-image-mcp gemini-image-mcp
 
 # ローカルのクローンから
@@ -97,7 +148,8 @@ uvx --from . gemini-image-mcp
 python -m gemini_image_mcp
 ```
 
-まず `auth_status` を呼び `ready: true` を確認してから `generate_image` を実行してください。
+まず `auth_status` を呼び状態を確認し、未認証なら `generate_image`（初回はブラウザが開く）
+または `reauthorize` で認証を通してください。
 
 ## MCP クライアント登録例（Amazon Quick / Claude Desktop）
 
@@ -106,8 +158,14 @@ python -m gemini_image_mcp
   "mcpServers": {
     "gemini-image": {
       "command": "uvx",
-      "args": ["--from", "git+https://github.com/tsukumonasu/gemini-image-mcp", "gemini-image-mcp"],
+      "args": [
+        "--from",
+        "git+https://github.com/tsukumonasu/gemini-image-mcp",
+        "gemini-image-mcp"
+      ],
       "env": {
+        "GEMINI_IMAGE_CLIENT_ID": "<YOUR_OAUTH_CLIENT_ID>",
+        "GEMINI_IMAGE_CLIENT_SECRET": "<YOUR_OAUTH_CLIENT_SECRET>",
         "GOOGLE_CLOUD_PROJECT": "<YOUR_PROJECT_ID>",
         "GEMINI_IMAGE_MODEL": "gemini-3.1-flash-lite-image"
       }
@@ -116,13 +174,12 @@ python -m gemini_image_mcp
 }
 ```
 
-ローカルのクローンを使う場合は `"args"` の git URL をクローン先の絶対パスに置き換えてください。
-
 ## 注意
 
 - 画像生成は課金対象です。料金は Gemini Enterprise Agent Platform のpricingを参照。
 - モデルの提供リージョンは `global`。将来変わる場合は `GEMINI_IMAGE_LOCATION` で調整。
 - 生成画像には SynthID 透かしと C2PA コンテンツクレデンシャルが付与されます。
+- OAuth クライアントシークレット・トークンは機密情報です。リポジトリにコミットしないでください。
 
 ## ライセンス
 

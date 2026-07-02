@@ -1,28 +1,32 @@
 """
-Gemini Image MCP Server — stdio 版（Gemini Enterprise Agent Platform + gcloud ADC 方式）
+Gemini Image MCP Server — stdio 版（MCP 内蔵ブラウザ OAuth 方式）
 
-自分の Google Cloud プロジェクトに OAuth (ADC) でログインし、公式の
-Gemini 画像モデル（Nano Banana 2 Lite / 2 / Pro）を Gemini Enterprise Agent Platform 経由で叩いて
-画像を生成する MCP サーバー。非公式APIには依存しない。
+自分の Google Cloud プロジェクトの OAuth クライアント（デスクトップアプリ型）で
+ブラウザログインし、Gemini 画像モデル（Nano Banana 2 Lite / 2 / Pro）を
+Gemini Enterprise Agent Platform 経由で叩いて画像を生成する MCP サーバー。
+gcloud / google-auth には依存しない。トークンは MCP 自身が保存・自動更新する。
 
 前提:
-  1. `gcloud auth application-default login` でログイン済み
-  2. 対象プロジェクトで Gemini Enterprise Agent Platform（aiplatform）API を有効化済み
-  3. プロジェクトを GOOGLE_CLOUD_PROJECT か GEMINI_IMAGE_PROJECT_ID で指定
-     （未指定なら gcloud config のデフォルトを使用）
+  1. Google Cloud Console で OAuth クライアント（デスクトップアプリ型）を作成
+  2. CLIENT_ID / CLIENT_SECRET を環境変数で渡す
+  3. 対象プロジェクトで Gemini Enterprise Agent Platform（aiplatform）API を有効化
+  4. 初回 generate_image / reauthorize 時にブラウザが開きログイン → トークン保存
 
 環境変数:
+  GEMINI_IMAGE_CLIENT_ID     : OAuth クライアントID（必須）
+  GEMINI_IMAGE_CLIENT_SECRET=[REDACTED_PASSWORD] クライアントシークレット（必須）
+  GEMINI_IMAGE_REDIRECT_PORT : 初回認可のローカルポート（既定 8765）
   GOOGLE_CLOUD_PROJECT / GEMINI_IMAGE_PROJECT_ID : 使用するGCPプロジェクトID
-  GEMINI_IMAGE_MODEL       : モデル。既定 gemini-3.1-flash-lite-image (Nano Banana 2 Lite)
-                            別名可: nano-banana-2-lite / nano-banana-2 / nano-banana-pro / nano-banana
-  GEMINI_IMAGE_LOCATION    : ロケーション。既定 global
-  GEMINI_IMAGE_ASPECT_RATIO: 既定アスペクト比。既定 1:1
-  GEMINI_IMAGE_SIZE  : 既定解像度。既定 1K
-  GEMINI_IMAGE_OUT_DIR     : out_path 省略時の出力先。既定 ~/gemini-images
-  GEMINI_IMAGE_TIMEOUT     : API タイムアウト秒。既定 180
+  GEMINI_IMAGE_MODEL         : モデル。既定 gemini-3.1-flash-lite-image (Nano Banana 2 Lite)
+                               別名: nano-banana-2-lite / nano-banana-2 / nano-banana-pro / nano-banana
+  GEMINI_IMAGE_LOCATION      : ロケーション。既定 global
+  GEMINI_IMAGE_ASPECT_RATIO  : 既定アスペクト比。既定 1:1
+  GEMINI_IMAGE_SIZE          : 既定解像度。既定 1K
+  GEMINI_IMAGE_OUT_DIR       : out_path 省略時の出力先。既定 ~/gemini-images
+  GEMINI_IMAGE_TIMEOUT       : API タイムアウト秒。既定 180
 
 登録例:
-  uvx --from . gemini-image-mcp
+  uvx --from git+https://github.com/tsukumonasu/gemini-image-mcp gemini-image-mcp
 """
 
 import os
@@ -59,13 +63,14 @@ class Settings:
         self.location = LOCATION
 
 
-def create_server(settings: Settings) -> FastMCP:
+def create_server(settings: Settings, tokens: ag_auth.TokenManager) -> FastMCP:
     app = FastMCP(
         name="Gemini Image MCP Server",
         instructions=(
-            "自分の Google Cloud プロジェクトの Gemini Enterprise Agent Platform 経由で Gemini 画像モデル"
-            "(Nano Banana 2 Lite / 2 / Pro) を使い画像を生成する MCP サーバー。"
-            "認証は gcloud ADC。auth_status で準備状況を確認し、generate_image で生成する。"
+            "自分の Google Cloud プロジェクトの Gemini Enterprise Agent Platform 経由で "
+            "Gemini 画像モデル(Nano Banana 2 Lite / 2 / Pro)を使い画像を生成する MCP サーバー。"
+            "認証は MCP 内蔵のブラウザ OAuth。auth_status で準備状況を確認し、"
+            "generate_image で生成する。認証エラー時は reauthorize を実行する。"
         ),
     )
 
@@ -75,7 +80,8 @@ def create_server(settings: Settings) -> FastMCP:
 
         Returns:
             ready: 画像生成の準備が整っているか
-            adc_available: gcloud ADC が利用可能か
+            auth: 認証状態（valid / expired / needs_reauth）
+            client_configured: OAuthクライアント(ID/SECRET)が設定済みか
             project_id: 解決されたプロジェクトID
             model / location: 現在の既定モデルとロケーション
             available_models: 選択可能なモデル一覧
@@ -88,45 +94,50 @@ def create_server(settings: Settings) -> FastMCP:
             "model_aliases": MODEL_ALIASES,
             "out_dir": str(settings.out_dir),
         }
-        try:
-            creds = ag_auth.load_credentials()
-        except ag_auth.AuthError as e:
-            info.update(
-                adc_available=False,
-                project_id=ag_auth.resolve_project_id(),
-                ready=False,
-                message=str(e),
-            )
-            return info
+        client_configured = bool(
+            tokens.settings.client_id and tokens.settings.client_secret
+        )
+        project_id = ag_auth.resolve_project_id()
+        auth_state = tokens.status()
 
-        project_id = ag_auth.resolve_project_id(adc_project=creds.adc_project)
-        # トークンが実際に取れるか軽く確認
-        token_ok = True
-        token_err = None
-        try:
-            creds.get_access_token()
-        except Exception as e:
-            token_ok = False
-            token_err = str(e)
-
-        ready = bool(project_id) and token_ok
-        if not project_id:
+        ready = client_configured and bool(project_id) and auth_state in ("valid", "expired")
+        if not client_configured:
             msg = (
-                "プロジェクトIDが解決できません。GOOGLE_CLOUD_PROJECT か "
-                "GEMINI_IMAGE_PROJECT_ID を設定するか、`gcloud config set project <ID>` を実行してください。"
+                "OAuth クライアントが未設定です。Google Cloud Console でデスクトップアプリ型の "
+                "OAuth クライアントを作成し、GEMINI_IMAGE_CLIENT_ID / GEMINI_IMAGE_CLIENT_SECRET "
+                "を設定してください。"
             )
-        elif not token_ok:
-            msg = f"アクセストークンの取得に失敗しました: {token_err}"
+        elif not project_id:
+            msg = (
+                "プロジェクトIDが未設定です。GOOGLE_CLOUD_PROJECT か GEMINI_IMAGE_PROJECT_ID を設定してください。"
+            )
+        elif auth_state == "needs_reauth":
+            msg = "未認証です。generate_image を実行するとブラウザが開きます（または reauthorize を実行）。"
         else:
             msg = "準備完了。generate_image を実行できます。"
 
         info.update(
-            adc_available=True,
+            client_configured=client_configured,
             project_id=project_id,
+            auth=auth_state,
             ready=ready,
             message=msg,
         )
         return info
+
+    @app.tool()
+    async def reauthorize() -> dict[str, Any]:
+        """ブラウザで Google に再ログインしてトークンを取り直す。
+
+        ブラウザが自動で開き、Google のログイン画面が表示されます。
+        認可を完了すると新しいトークンが保存されます。
+        認証エラー（401等）や Refresh Token 失効時に実行してください。
+        """
+        try:
+            await tokens.reauthorize_async()
+        except ag_auth.AuthError as e:
+            raise ValueError(str(e)) from None
+        return {"status": "ok", "message": "再認証が完了し、トークンを更新しました。"}
 
     @app.tool()
     async def list_models() -> dict[str, Any]:
@@ -168,7 +179,6 @@ def create_server(settings: Settings) -> FastMCP:
         Returns:
             success / images / out_path / count / model / project_id
         """
-        # バリデーション
         if aspect_ratio not in VALID_ASPECT_RATIOS:
             raise ValueError(f"無効なアスペクト比: {aspect_ratio}。有効値: {VALID_ASPECT_RATIOS}")
         if image_size not in VALID_IMAGE_SIZES:
@@ -178,20 +188,22 @@ def create_server(settings: Settings) -> FastMCP:
 
         resolved_model = resolve_model(model)
 
-        # 認証
-        try:
-            creds = ag_auth.load_credentials()
-        except ag_auth.AuthError as e:
-            raise ValueError(str(e)) from None
-
-        proj = ag_auth.resolve_project_id(explicit=project_id, adc_project=creds.adc_project)
+        proj = ag_auth.resolve_project_id(explicit=project_id)
         if not proj:
             raise ValueError(
                 "プロジェクトIDが解決できません。GOOGLE_CLOUD_PROJECT か "
                 "GEMINI_IMAGE_PROJECT_ID を設定してください。"
             )
 
-        access_token = creds.get_access_token()
+        # アクセストークン取得（期限切れは自動更新、失効時は再認可を促す）
+        try:
+            access_token = await tokens.get_token()
+        except ag_auth.ReauthorizationRequired as e:
+            raise ValueError(
+                f"{e} 認証が必要です。reauthorize ツールを実行してブラウザでログインしてください。"
+            ) from None
+        except ag_auth.AuthError as e:
+            raise ValueError(str(e)) from None
 
         # 入力画像（編集モード）
         input_part = ag_api.image_to_inline_data(input_image) if input_image else None
@@ -240,7 +252,9 @@ def main() -> None:
     """uvx / コンソールスクリプトのエントリポイント。"""
     logging.basicConfig(level=logging.INFO)
     settings = Settings()
-    mcp = create_server(settings)
+    auth_settings = ag_auth.Settings()
+    tokens = ag_auth.TokenManager(auth_settings)
+    mcp = create_server(settings, tokens)
     mcp.run(transport="stdio")
 
 
