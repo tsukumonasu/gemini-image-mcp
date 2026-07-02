@@ -15,7 +15,7 @@ gcloud / google-auth には依存しない。トークンは MCP 自身が保存
 環境変数:
   GEMINI_IMAGE_CLIENT_ID     : OAuth クライアントID（必須）
   GEMINI_IMAGE_CLIENT_SECRET=[REDACTED_PASSWORD] クライアントシークレット（必須）
-  GEMINI_IMAGE_REDIRECT_PORT : 初回認可のローカルポート（既定 8765）
+  GEMINI_IMAGE_REDIRECT_PORT : 初回認可のローカルポート（未指定なら空きポートを自動選択）
   GOOGLE_CLOUD_PROJECT / GEMINI_IMAGE_PROJECT_ID : 使用するGCPプロジェクトID
   GEMINI_IMAGE_MODEL         : モデル。既定 gemini-3.1-flash-lite-image (Nano Banana 2 Lite)
                                別名: nano-banana-2-lite / nano-banana-2 / nano-banana-pro / nano-banana

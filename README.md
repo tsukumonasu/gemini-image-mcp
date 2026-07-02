@@ -53,9 +53,9 @@ https://aiplatform.googleapis.com/v1/projects/{PROJECT}/locations/global
 5. 表示される **クライアントID** と **クライアントシークレット** を控える
    （後から「認証情報」画面でも確認・再ダウンロード可能）
 
-> **なぜ「デスクトップアプリ」型か**: この種類だけが `http://localhost:ポート/...` への
-> ループバックリダイレクトを標準で許可します。本 MCP は初回認可時に `localhost:8765`
-> でコールバックを受けるため、デスクトップアプリ型が必須です（ウェブアプリ型は
+> **なぜ「デスクトップアプリ」型か**: この種類だけが `http://127.0.0.1:ポート/...` への
+> ループバックリダイレクトを標準で許可します。本 MCP は初回認可時に空きポートを自動選択して
+> コールバックを受けるため、デスクトップアプリ型が必須です（ウェブアプリ型は
 > リダイレクトURIの手動登録が必要になり非推奨）。
 
 ### 3. Gemini Enterprise Agent Platform（aiplatform）API を有効化
@@ -85,7 +85,7 @@ Google ログイン画面が表示されます。自分のアカウントでロ�
 | ログイン時「アクセスをブロック」 | OAuth同意画面が「外部」でテストユーザー未登録 → 手順1-6で自分を追加 |
 | `redirect_uri_mismatch` | クライアントが「デスクトップアプリ」型でない → 手順2で作り直す |
 | `403 PERMISSION_DENIED` | Vertex AI API 未有効化 → 手順3を実施 |
-| ポート衝突（8765使用中） | 環境変数 `GEMINI_IMAGE_REDIRECT_PORT` で別ポートを指定 |
+| ブラウザに「Unauthorized」等が出て認可が進まない | 既定では空きポートを自動選択するため通常は発生しません。`GEMINI_IMAGE_REDIRECT_PORT` を明示指定していて他プロセスと衝突している場合は、その指定を外して自動割り当てに戻してください |
 
 ## モデル
 
@@ -127,7 +127,7 @@ Google ログイン画面が表示されます。自分のアカウントでロ�
 | `GEMINI_IMAGE_CLIENT_ID` | (なし・**必須**) | OAuth クライアントID |
 | `GEMINI_IMAGE_CLIENT_SECRET` | (なし・**必須**) | OAuth クライアントシークレット |
 | `GOOGLE_CLOUD_PROJECT` / `GEMINI_IMAGE_PROJECT_ID` | (なし・**必須**) | 使用するGCPプロジェクトID |
-| `GEMINI_IMAGE_REDIRECT_PORT` | `8765` | 初回認可で使うローカルポート |
+| `GEMINI_IMAGE_REDIRECT_PORT` | (自動) | 初回認可で使うローカルポート。未指定なら空きポートを自動選択 |
 | `GEMINI_IMAGE_MODEL` | `gemini-3.1-flash-lite-image` | モデル（別名可） |
 | `GEMINI_IMAGE_LOCATION` | `global` | ロケーション |
 | `GEMINI_IMAGE_ASPECT_RATIO` | `1:1` | 既定アスペクト比 |

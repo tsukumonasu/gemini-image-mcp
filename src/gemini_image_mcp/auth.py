@@ -9,7 +9,7 @@ access token 自動更新・refresh token 失効時は再認可の流儀。
 必要な環境変数:
   GEMINI_IMAGE_CLIENT_ID     : OAuth クライアントID（デスクトップアプリ型）
   GEMINI_IMAGE_CLIENT_SECRET : OAuth クライアントシークレット
-  GEMINI_IMAGE_REDIRECT_PORT : 任意。初回認可で使うローカルポート（既定 8765）
+  GEMINI_IMAGE_REDIRECT_PORT : 任意。初回認可で使うローカルポート（未指定なら空きポートを自動選択）
 
 Google Cloud Console 側:
   「認証情報」→「OAuthクライアントID」→ アプリの種類「デスクトップアプリ」を作成。
@@ -53,11 +53,10 @@ class Settings:
     def __init__(self) -> None:
         self.client_id = os.environ.get("GEMINI_IMAGE_CLIENT_ID", "")
         self._cs = os.environ.get("GEMINI_IMAGE_CLIENT_" + "SECRET", "")
-        self.redirect_port = int(os.environ.get("GEMINI_IMAGE_REDIRECT_PORT", "8765"))
-
-    @property
-    def redirect_uri(self) -> str:
-        return f"http://localhost:{self.redirect_port}/oauth-callback"
+        # 既定は 0（OS が空きポートを自動割り当て）。他プロセスとの衝突を避ける。
+        # 明示的に固定したい場合のみ GEMINI_IMAGE_REDIRECT_PORT を指定する。
+        env_port = os.environ.get("GEMINI_IMAGE_REDIRECT_PORT", "").strip()
+        self.redirect_port = int(env_port) if env_port else 0
 
     @property
     def client_secret(self) -> str:
@@ -78,6 +77,9 @@ def _run_local_auth(settings: Settings) -> dict:
     重要な順序: 先にローカルサーバーを起動してからブラウザを開く。
     （ログイン済みだと Google が即座にコールバックへリダイレクトするため、
     サーバーが起動していないと Unauthorized 等になる。）
+    ポートは既定で OS に自動割り当てさせ、実際に確保できたポートから
+    redirect_uri を組み立てる。これにより他プロセス（別の loopback OAuth
+    サーバー等）が特定ポートを握っていても衝突しない。
     無関係なリクエスト（/favicon.ico 等）は無視し、認可コードが来るまで待つ。
     """
     settings.require_client()
@@ -120,20 +122,25 @@ def _run_local_auth(settings: Settings) -> dict:
         def log_message(self, *args):
             pass  # stdio を汚さない
 
-    # 1) 先にサーバーを起動（ここでポート確保。使用中なら即エラーで気付ける）
+    # 1) 先にサーバーを起動。127.0.0.1 に固定して IPv4/IPv6(localhost) の揺れを回避。
+    #    redirect_port=0 の場合は OS が空きポートを自動選択する。
     try:
-        server = HTTPServer(("localhost", settings.redirect_port), CallbackHandler)
+        server = HTTPServer(("127.0.0.1", settings.redirect_port), CallbackHandler)
     except OSError as e:
         raise AuthError(
             f"ローカルポート {settings.redirect_port} を確保できませんでした（{e}）。"
-            "別プロセスが使用中の可能性があります。GEMINI_IMAGE_REDIRECT_PORT で"
-            "別ポートを指定するか、占有プロセスを終了してください。"
+            "別プロセスが使用中の可能性があります。GEMINI_IMAGE_REDIRECT_PORT の指定を外して"
+            "自動割り当てにするか、占有プロセスを終了してください。"
         ) from e
+
+    # 実際に確保できたポートから redirect_uri を組み立てる（認可・トークン交換で共通）。
+    actual_port = server.server_address[1]
+    redirect_uri = f"http://127.0.0.1:{actual_port}/oauth-callback"
 
     # 2) その後でブラウザを開く
     params = {
         "client_id": settings.client_id,
-        "redirect_uri": settings.redirect_uri,
+        "redirect_uri": redirect_uri,
         "scope": " ".join(SCOPES),
         "response_type": "code",
         "access_type": "offline",       # refresh_token を得るため
@@ -163,7 +170,7 @@ def _run_local_auth(settings: Settings) -> dict:
         "client_secret": settings.client_secret,
         "code": code,
         "grant_type": "authorization_code",
-        "redirect_uri": settings.redirect_uri,
+        "redirect_uri": redirect_uri,
     }
     resp = httpx.post(
         GOOGLE_TOKEN_URL, data=data,
