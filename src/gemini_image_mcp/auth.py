@@ -73,27 +73,64 @@ class Settings:
 
 
 def _run_local_auth(settings: Settings) -> dict:
-    """ブラウザで認可し、トークン辞書を返す。初回のみ実行。"""
+    """ブラウザで認可し、トークン辞書を返す。初回のみ実行。
+
+    重要な順序: 先にローカルサーバーを起動してからブラウザを開く。
+    （ログイン済みだと Google が即座にコールバックへリダイレクトするため、
+    サーバーが起動していないと Unauthorized 等になる。）
+    無関係なリクエスト（/favicon.ico 等）は無視し、認可コードが来るまで待つ。
+    """
     settings.require_client()
-    auth_code_holder: dict[str, str] = {}
+    state_value = "gemini-image-mcp"
+    result: dict[str, str] = {}
 
     class CallbackHandler(BaseHTTPRequestHandler):
         def do_GET(self):
             parsed = urllib.parse.urlparse(self.path)
+            # コールバック以外（favicon 等）は 204 で軽く返し、待機を続ける
             if parsed.path != "/oauth-callback":
-                self.send_response(404)
+                self.send_response(204)
                 self.end_headers()
                 return
             qs = urllib.parse.parse_qs(parsed.query)
-            auth_code_holder["code"] = qs.get("code", [""])[0]
+            code = qs.get("code", [""])[0]
+            err = qs.get("error", [""])[0]
+            state = qs.get("state", [""])[0]
+
+            if err:
+                result["error"] = err
+                body = f"認可が拒否されました: {err}。このタブを閉じてください。"
+            elif not code:
+                result["error"] = "no_code"
+                body = "認可コードを取得できませんでした。このタブを閉じてください。"
+            elif state != state_value:
+                result["error"] = "state_mismatch"
+                body = "state が一致しません（セキュリティ検証エラー）。このタブを閉じてください。"
+            else:
+                result["code"] = code
+                body = "認可が完了しました。このタブを閉じてください。"
+
+            data = body.encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(data)))
             self.end_headers()
-            self.wfile.write("認可が完了しました。このタブを閉じてください。".encode("utf-8"))
+            self.wfile.write(data)
 
         def log_message(self, *args):
             pass  # stdio を汚さない
 
+    # 1) 先にサーバーを起動（ここでポート確保。使用中なら即エラーで気付ける）
+    try:
+        server = HTTPServer(("localhost", settings.redirect_port), CallbackHandler)
+    except OSError as e:
+        raise AuthError(
+            f"ローカルポート {settings.redirect_port} を確保できませんでした（{e}）。"
+            "別プロセスが使用中の可能性があります。GEMINI_IMAGE_REDIRECT_PORT で"
+            "別ポートを指定するか、占有プロセスを終了してください。"
+        ) from e
+
+    # 2) その後でブラウザを開く
     params = {
         "client_id": settings.client_id,
         "redirect_uri": settings.redirect_uri,
@@ -101,18 +138,23 @@ def _run_local_auth(settings: Settings) -> dict:
         "response_type": "code",
         "access_type": "offline",       # refresh_token を得るため
         "prompt": "consent",            # 毎回 refresh_token を確実に得る
-        "state": "gemini-image-mcp",
+        "state": state_value,
     }
     auth_url = GOOGLE_AUTH_URL + "?" + urllib.parse.urlencode(params)
     logger.info("ブラウザで認可してください: %s", auth_url)
-    webbrowser.open(auth_url)
+    try:
+        webbrowser.open(auth_url)
 
-    server = HTTPServer(("localhost", settings.redirect_port), CallbackHandler)
-    while "code" not in auth_code_holder:
-        server.handle_request()
-    server.server_close()
+        # 3) 認可コード（または明示エラー）が来るまでリクエストを捌き続ける
+        while "code" not in result and "error" not in result:
+            server.handle_request()
+    finally:
+        server.server_close()
 
-    code = auth_code_holder["code"]
+    if "error" in result:
+        raise AuthError(f"認可に失敗しました: {result['error']}")
+
+    code = result.get("code")
     if not code:
         raise AuthError("認可コードを取得できませんでした。")
 
