@@ -91,12 +91,16 @@ Google ログイン画面が表示されます。自分のアカウントでロ�
 
 `GEMINI_IMAGE_MODEL` 環境変数、または `generate_image` の `model` 引数で切替。別名も使えます。
 
-| 別名 | モデルID | 説明 |
-|------|----------|------|
-| `nano-banana-2-lite` | `gemini-3.1-flash-lite-image` | **既定**。最速・最安（Nano Banana 2 Lite） |
-| `nano-banana-2` | `gemini-3.1-flash-image` | 万能・4K対応（Nano Banana 2） |
-| `nano-banana-pro` | `gemini-3-pro-image` | 最高品質（Nano Banana Pro） |
-| `nano-banana` | `gemini-2.5-flash-image` | 旧世代 |
+| 別名 | モデルID | 説明 | 対応解像度 |
+|------|----------|------|-----------|
+| `nano-banana-2-lite` | `gemini-3.1-flash-lite-image` | **既定**。最速・最安（Nano Banana 2 Lite） | `1K` のみ |
+| `nano-banana-2` | `gemini-3.1-flash-image` | 万能・4K対応（Nano Banana 2） | `512/1K/2K/4K` |
+| `nano-banana-pro` | `gemini-3-pro-image` | 最高品質（Nano Banana Pro） | `1K/2K/4K` |
+| `nano-banana` | `gemini-2.5-flash-image` | 旧世代 | `1K` のみ |
+
+> **解像度はモデル依存**: 既定の Nano Banana 2 Lite は **1K のみ**対応です。2K/4K を指定しても
+> 自動で対応範囲（1K）に丸めて生成します。高解像度が必要な場合は `nano-banana-2`（〜4K）や
+> `nano-banana-pro`（〜4K）を指定してください。
 
 ## ツール
 
@@ -115,7 +119,7 @@ Google ログイン画面が表示されます。自分のアカウントでロ�
 | `out_path` | (なし) | 出力先パス。省略時は `GEMINI_IMAGE_OUT_DIR` に自動命名で保存 |
 | `model` | 既定モデル | 使用モデル（別名可） |
 | `aspect_ratio` | `1:1` | `1:1/3:2/2:3/3:4/1:4/4:1/4:3/4:5/5:4/1:8/8:1/9:16/16:9/21:9/9:21` |
-| `image_size` | `1K` | `512/1K/2K/4K` |
+| `image_size` | `1K` | `512/1K/2K/4K`（対応値はモデル依存。非対応値は自動で丸める） |
 | `count` | `1` | 生成枚数（1〜4） |
 | `input_image` | (なし) | 画像編集の入力元パス。指定すると編集モード |
 | `project_id` | (なし) | プロジェクトID上書き |

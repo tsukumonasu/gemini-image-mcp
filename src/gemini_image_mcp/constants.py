@@ -67,6 +67,44 @@ DEFAULT_ASPECT_RATIO = os.environ.get("GEMINI_IMAGE_ASPECT_RATIO", "1:1")
 VALID_IMAGE_SIZES = ["512", "1K", "2K", "4K"]
 DEFAULT_IMAGE_SIZE = os.environ.get("GEMINI_IMAGE_SIZE", "1K")
 
+# モデルごとにサポートする imageSize（公式ドキュメントより）。
+# 非対応サイズを渡すと API が 400 INVALID_ARGUMENT を返すため、事前に丸める。
+#   - gemini-3.1-flash-lite-image (Nano Banana 2 Lite): 1K のみ
+#   - gemini-3.1-flash-image      (Nano Banana 2)      : 512 / 1K / 2K / 4K
+#   - gemini-3-pro-image          (Nano Banana Pro)    : 1K / 2K / 4K
+#   - gemini-2.5-flash-image      (Nano Banana 旧)     : 1K のみ
+MODEL_IMAGE_SIZES = {
+    "gemini-3.1-flash-lite-image": ["1K"],
+    "gemini-3.1-flash-image": ["512", "1K", "2K", "4K"],
+    "gemini-3-pro-image": ["1K", "2K", "4K"],
+    "gemini-2.5-flash-image": ["1K"],
+}
+
+# 解像度の大小関係（丸め計算用）
+_SIZE_RANK = {"512": 0, "1K": 1, "2K": 2, "4K": 3}
+
+
+def supported_image_sizes(model: str) -> list[str]:
+    """指定モデルが対応する imageSize の一覧を返す。未知モデルは全許容にフォールバック。"""
+    return MODEL_IMAGE_SIZES.get(model, VALID_IMAGE_SIZES)
+
+
+def clamp_image_size(model: str, requested: str) -> str:
+    """要求サイズをモデルが対応する範囲へ丸める。
+
+    - 対応していればそのまま返す。
+    - 対応外なら「要求値以下で最大のサポート値」を返す（例: Lite に 2K → 1K）。
+    - 要求値より大きいサイズしか無ければ、対応する中で最小の値を返す。
+    """
+    allowed = supported_image_sizes(model)
+    if requested in allowed:
+        return requested
+    req_rank = _SIZE_RANK.get(requested, _SIZE_RANK[DEFAULT_IMAGE_SIZE])
+    lower_or_equal = [s for s in allowed if _SIZE_RANK[s] <= req_rank]
+    if lower_or_equal:
+        return max(lower_or_equal, key=lambda s: _SIZE_RANK[s])
+    return min(allowed, key=lambda s: _SIZE_RANK[s])
+
 # --- 出力先 ---
 DEFAULT_OUT_DIR = os.environ.get(
     "GEMINI_IMAGE_OUT_DIR", os.path.expanduser("~/gemini-images")

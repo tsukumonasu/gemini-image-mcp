@@ -49,7 +49,10 @@ from .constants import (
     VALID_IMAGE_SIZES,
     SUPPORTED_MODELS,
     MODEL_ALIASES,
+    MODEL_IMAGE_SIZES,
     resolve_model,
+    clamp_image_size,
+    supported_image_sizes,
 )
 from .image_saver import save_images
 
@@ -146,9 +149,12 @@ def create_server(settings: Settings, tokens: ag_auth.TokenManager) -> FastMCP:
             "models": SUPPORTED_MODELS,
             "aliases": MODEL_ALIASES,
             "default": DEFAULT_MODEL,
+            "image_sizes_by_model": MODEL_IMAGE_SIZES,
             "note": (
                 "generate_image の model 引数、または環境変数 GEMINI_IMAGE_MODEL で指定できます。"
                 "別名（nano-banana-2-lite など）も使えます。"
+                "対応解像度はモデルごとに異なります（image_sizes_by_model を参照）。"
+                "高解像度(2K/4K)が必要なら nano-banana-2 / nano-banana-pro を指定してください。"
             ),
         }
 
@@ -171,7 +177,10 @@ def create_server(settings: Settings, tokens: ag_auth.TokenManager) -> FastMCP:
             model: 使用モデル。省略時は既定（GEMINI_IMAGE_MODEL / Nano Banana 2 Lite）。
                    別名 nano-banana-2-lite / nano-banana-2 / nano-banana-pro / nano-banana 可。
             aspect_ratio: アスペクト比（1:1, 16:9, 9:16, 4:3, 3:2, ... 21:9, 9:21 等）。
-            image_size: 解像度（512 / 1K / 2K / 4K）。
+            image_size: 解像度（512 / 1K / 2K / 4K）。ただし対応値はモデル依存:
+                        Nano Banana 2 Lite(既定)/旧 Nano Banana は 1K のみ、
+                        Nano Banana 2 は 512/1K/2K/4K、Pro は 1K/2K/4K。
+                        非対応値を指定した場合は自動で対応範囲に丸めて生成する。
             count: 生成枚数（1〜4）。
             input_image: 画像編集の入力元パス（任意）。指定すると編集モード。
             project_id: プロジェクトID上書き（任意）。
@@ -187,6 +196,18 @@ def create_server(settings: Settings, tokens: ag_auth.TokenManager) -> FastMCP:
             raise ValueError("count は 1〜4 の範囲で指定してください。")
 
         resolved_model = resolve_model(model)
+
+        # モデルごとに対応解像度が異なる（例: Nano Banana 2 Lite は 1K のみ）。
+        # 非対応サイズは API が 400 を返すため、対応範囲へ丸めて確実に成功させる。
+        effective_image_size = clamp_image_size(resolved_model, image_size)
+        size_note = None
+        if effective_image_size != image_size:
+            size_note = (
+                f"モデル {resolved_model} は image_size={image_size} に非対応のため "
+                f"{effective_image_size} に調整しました（対応: "
+                f"{'/'.join(supported_image_sizes(resolved_model))}）。"
+            )
+            logger.info(size_note)
 
         proj = ag_auth.resolve_project_id(explicit=project_id)
         if not proj:
@@ -216,7 +237,7 @@ def create_server(settings: Settings, tokens: ag_auth.TokenManager) -> FastMCP:
             resolved_model,
             contents,
             aspect_ratio=aspect_ratio,
-            image_size=image_size,
+            image_size=effective_image_size,
             count=count,
             location=settings.location,
             timeout=settings.timeout,
@@ -236,14 +257,18 @@ def create_server(settings: Settings, tokens: ag_auth.TokenManager) -> FastMCP:
 
         saved = save_images(images, prompt, output_dir, custom_name=custom_name)
 
-        return {
+        result: dict[str, Any] = {
             "success": True,
             "images": saved,
             "out_path": saved[0]["path"] if saved else None,
             "count": len(saved),
             "model": resolved_model,
+            "image_size": effective_image_size,
             "project_id": proj,
         }
+        if size_note:
+            result["note"] = size_note
+        return result
 
     return app
 
