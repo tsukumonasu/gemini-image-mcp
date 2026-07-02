@@ -1,0 +1,10 @@
+__pycache__/
+*.pyc
+.venv/
+venv/
+dist/
+build/
+*.egg-info/
+.DS_Store
+# 生成画像のデフォルト出力先（誤コミット防止）
+gemini-images/

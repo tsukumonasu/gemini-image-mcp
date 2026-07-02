@@ -1,0 +1,28 @@
+[project]
+name = "gemini-image-mcp"
+version = "0.2.0"
+description = "Image generation MCP server (stdio) — calls Gemini image models (Nano Banana) on Gemini Enterprise Agent Platform using gcloud ADC"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+authors = [{ name = "tsukumonasu" }]
+keywords = ["mcp", "vertex-ai", "gemini", "nano-banana", "image-generation"]
+dependencies = [
+    "mcp>=1.9.0",
+    "httpx>=0.27.0",
+    "google-auth>=2.30.0",
+]
+
+[project.urls]
+Homepage = "https://github.com/tsukumonasu/gemini-image-mcp"
+Repository = "https://github.com/tsukumonasu/gemini-image-mcp"
+
+[project.scripts]
+gemini-image-mcp = "gemini_image_mcp:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/gemini_image_mcp"]
