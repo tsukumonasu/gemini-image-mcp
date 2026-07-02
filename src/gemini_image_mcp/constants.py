@@ -44,13 +44,22 @@ SUPPORTED_MODELS = [
     "gemini-3-pro-image",           # Nano Banana Pro（最高品質）
     "gemini-2.5-flash-image",       # Nano Banana（旧）
 ]
-# 既定は記事のモデル（Nano Banana 2 Lite）
-_DEFAULT_MODEL_RAW = os.environ.get("GEMINI_IMAGE_MODEL", "gemini-3.1-flash-lite-image")
+# 環境変数 GEMINI_IMAGE_MODEL が設定されていれば、それを常に使う（呼び出し側の
+# model 引数より優先＝強制）。未設定なら記事のモデル（Nano Banana 2 Lite）を既定とする。
+_ENV_MODEL_RAW = os.environ.get("GEMINI_IMAGE_MODEL", "").strip()
+MODEL_FORCED = bool(_ENV_MODEL_RAW)
+_DEFAULT_MODEL_RAW = _ENV_MODEL_RAW or "gemini-3.1-flash-lite-image"
 DEFAULT_MODEL = MODEL_ALIASES.get(_DEFAULT_MODEL_RAW, _DEFAULT_MODEL_RAW)
 
 
 def resolve_model(model: str | None) -> str:
-    """別名を実モデルIDに解決する。None なら既定。"""
+    """別名を実モデルIDに解決する。
+
+    GEMINI_IMAGE_MODEL が設定されている場合は、引数 model を無視して常に
+    環境変数のモデルを返す。未設定なら引数のモデル（別名可）、無ければ既定。
+    """
+    if MODEL_FORCED:
+        return DEFAULT_MODEL
     if not model:
         return DEFAULT_MODEL
     return MODEL_ALIASES.get(model, model)

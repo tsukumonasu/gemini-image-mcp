@@ -50,6 +50,7 @@ from .constants import (
     SUPPORTED_MODELS,
     MODEL_ALIASES,
     MODEL_IMAGE_SIZES,
+    MODEL_FORCED,
     resolve_model,
     clamp_image_size,
     supported_image_sizes,
@@ -174,8 +175,9 @@ def create_server(settings: Settings, tokens: ag_auth.TokenManager) -> FastMCP:
         Args:
             prompt: 生成したい画像の説明。input_image 指定時は編集指示。
             out_path: 出力先ファイルパス。省略時は GEMINI_IMAGE_OUT_DIR に自動命名で保存。
-            model: 使用モデル。省略時は既定（GEMINI_IMAGE_MODEL / Nano Banana 2 Lite）。
-                   別名 nano-banana-2-lite / nano-banana-2 / nano-banana-pro / nano-banana 可。
+            model: 使用モデル。別名 nano-banana-2-lite / nano-banana-2 / nano-banana-pro / nano-banana 可。
+                   ただし環境変数 GEMINI_IMAGE_MODEL が設定されている場合は、この引数は無視され
+                   常に GEMINI_IMAGE_MODEL のモデルを使用する。未設定時のみこの引数（無ければ既定）を使う。
             aspect_ratio: アスペクト比（1:1, 16:9, 9:16, 4:3, 3:2, ... 21:9, 9:21 等）。
             image_size: 解像度（512 / 1K / 2K / 4K）。ただし対応値はモデル依存:
                         Nano Banana 2 Lite(既定)/旧 Nano Banana は 1K のみ、
@@ -196,6 +198,15 @@ def create_server(settings: Settings, tokens: ag_auth.TokenManager) -> FastMCP:
             raise ValueError("count は 1〜4 の範囲で指定してください。")
 
         resolved_model = resolve_model(model)
+
+        # GEMINI_IMAGE_MODEL 指定時は環境変数のモデルを強制。引数 model は無視される。
+        model_note = None
+        if MODEL_FORCED and model and MODEL_ALIASES.get(model, model) != resolved_model:
+            model_note = (
+                f"model={model} が指定されましたが、環境変数 GEMINI_IMAGE_MODEL の "
+                f"{resolved_model} を使用します。"
+            )
+            logger.info(model_note)
 
         # モデルごとに対応解像度が異なる（例: Nano Banana 2 Lite は 1K のみ）。
         # 非対応サイズは API が 400 を返すため、対応範囲へ丸めて確実に成功させる。
@@ -266,8 +277,9 @@ def create_server(settings: Settings, tokens: ag_auth.TokenManager) -> FastMCP:
             "image_size": effective_image_size,
             "project_id": proj,
         }
-        if size_note:
-            result["note"] = size_note
+        notes = [n for n in (model_note, size_note) if n]
+        if notes:
+            result["note"] = " ".join(notes)
         return result
 
     return app
