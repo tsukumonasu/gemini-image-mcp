@@ -3,12 +3,12 @@ name = "gemini-image-mcp"
 version = "0.3.0"
 description = "Image generation MCP server (stdio) — calls Gemini image models (Nano Banana) on Gemini Enterprise Agent Platform using browser OAuth"
 readme = "README.md"
-requires-python = ">=3.10"
+requires-python = ">=3.10,<3.14"
 license = { text = "MIT" }
 authors = [{ name = "tsukumonasu" }]
 keywords = ["mcp", "gemini", "nano-banana", "image-generation", "oauth"]
 dependencies = [
-    "mcp>=1.9.0",
+    "mcp>=1.9.0,<2",
     "httpx>=0.27.0",
 ]
 
